@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import sys
 import time
 from datetime import datetime
 from urllib.parse import urljoin
@@ -8,6 +9,8 @@ from urllib.parse import urljoin
 import requests
 from google import genai
 from google.genai import types
+
+sys.stdout.reconfigure(line_buffering=True)
 
 VK_DOMAIN = "nk_knn"
 VK_GROUP_URLS = [
@@ -100,7 +103,6 @@ def find_recent_pdfs_via_vk_api() -> list[tuple[str, str]]:
                     continue
 
                 doc_date = extract_date_from_text(combined)
-                # Берём все расписания на сегодня и будущие дни (например, суббота + понедельник)
                 if doc_date:
                     if doc_date < today_str and len(results) > 0:
                         continue
@@ -109,7 +111,7 @@ def find_recent_pdfs_via_vk_api() -> list[tuple[str, str]]:
                     seen_dates.add(doc_date)
 
                 results.append((url, f"VK API: {title} | {post_text[:120]}"))
-                if len(results) >= 3:
+                if len(results) >= 2:
                     return results
 
     except Exception as e:
@@ -158,7 +160,7 @@ def find_latest_pdf_via_html() -> list[tuple[str, str]]:
 def download_file(url: str, dest_path: str) -> bool:
     try:
         session = requests.Session()
-        resp = session.get(url, headers=HEADERS, timeout=30, allow_redirects=True)
+        resp = session.get(url, headers=HEADERS, timeout=25, allow_redirects=True)
         resp.raise_for_status()
 
         if resp.content.startswith(b"%PDF"):
@@ -174,7 +176,7 @@ def download_file(url: str, dest_path: str) -> bool:
         )
         if direct_match:
             direct_url = direct_match.group(0).replace("\\/", "/").replace("&amp;", "&")
-            resp2 = session.get(direct_url, headers=HEADERS, timeout=30, allow_redirects=True)
+            resp2 = session.get(direct_url, headers=HEADERS, timeout=25, allow_redirects=True)
             resp2.raise_for_status()
             if resp2.content.startswith(b"%PDF"):
                 with open(dest_path, "wb") as f:
@@ -215,7 +217,10 @@ def parse_group_schedule_with_gemini(
     with open(pdf_path, "rb") as f:
         pdf_bytes = f.read()
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=45_000),
+    )
 
     date_hint_line = (
         f'Подсказка: в названии файла указана дата "{hint_date}". Используй её, если в самом PDF дата не указана явно.\n'
@@ -253,9 +258,9 @@ def parse_group_schedule_with_gemini(
 
     response = None
     for model_name in GEMINI_MODELS:
-        for attempt in range(1, 4):
+        for attempt in range(1, 3):
             try:
-                print(f"Пробуем модель {model_name} (попытка {attempt}/3)...")
+                print(f"Пробуем модель {model_name} (попытка {attempt}/2)...")
                 response = client.models.generate_content(
                     model=model_name,
                     contents=[pdf_part, prompt],
@@ -266,9 +271,9 @@ def parse_group_schedule_with_gemini(
                 )
                 break
             except Exception as e:
-                print(f"Ошибка {model_name} (попытка {attempt}/3): {e}")
-                if attempt < 3:
-                    time.sleep(5 * attempt)
+                print(f"Ошибка {model_name} (попытка {attempt}/2): {e}")
+                if attempt < 2:
+                    time.sleep(3)
         if response is not None:
             break
 
@@ -362,7 +367,6 @@ def main() -> None:
             print("Не удалось скачать PDF:", pdf_url)
 
     if updated_any:
-        # Сортируем дни по дате
         schedule["days"] = dict(sorted(schedule["days"].items()))
         schedule["updatedAt"] = datetime.now().strftime("%Y-%m-%d %H:%M")
 
