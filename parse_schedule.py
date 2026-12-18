@@ -5,6 +5,7 @@ import sys
 import time
 from datetime import datetime
 from urllib.parse import urljoin
+from zoneinfo import ZoneInfo
 
 import requests
 from google import genai
@@ -12,6 +13,7 @@ from google.genai import types
 
 sys.stdout.reconfigure(line_buffering=True)
 
+MSK_TZ = ZoneInfo("Europe/Moscow")
 VK_DOMAIN = "nk_knn"
 VK_GROUP_URLS = [
     f"https://m.vk.com/{VK_DOMAIN}",
@@ -32,6 +34,10 @@ HEADERS = {
     ),
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
 }
+
+
+def now_msk() -> datetime:
+    return datetime.now(MSK_TZ)
 
 
 def is_first_second_course_text(text: str) -> bool:
@@ -59,7 +65,7 @@ def find_recent_pdfs_via_vk_api() -> list[tuple[str, str]]:
         print("VK_TOKEN не задан — пропускаем VK API")
         return []
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = now_msk().strftime("%Y-%m-%d")
     results: list[tuple[str, str]] = []
     seen_dates: set[str] = set()
 
@@ -235,11 +241,11 @@ def parse_group_schedule_with_gemini(
 1. Таблица состоит из горизонтальных блоков по 4 группы в ряд. У КАЖДОЙ группы ровно 3 вертикальные колонки под её номером: [Время] | [Предмет и преподаватель] | [Кабинет].
 2. Найди заголовок ровно "{group}" (обычно он в крайнем правом блоке, под ним буква "Б"). Читай ТОЛЬКО 3 колонки строго под "{group}". НИКОГДА не бери пары из соседней группы слева (например, 2554)!
 3. ПУСТЫЕ ЯЧЕЙКИ: если в строке под "{group}" колонка предмета ПУСТАЯ — пропусти эту строку. НИКОГДА не сдвигай нижние пары вверх на пустое время! Бери время строго из колонки [Время] той же самой строки, где написан предмет.
-4. ОСОБОЕ ПРАВИЛО ДЛЯ "8.00" / "08:00" НАД КАБИНЕТОМ: если рядом с парой или над/внутри ячейки кабинета (например, над "А302") написано "8.00" или "08:00", это перенос на 0-ю пару в 08:00 -> поставь "start": "08:00", "end": "09:40".
+4. ОСОБОЕ ПРАВИЛО ДЛЯ "8.00" / "08:00" НАД КАБИНЕТОМ: если рядом с парой или над/внутри ячейки кабинета (например, над "А302") написано "8.00" или "08:00", это перенос на 0-ю пару в 08:00! Поставь "start": "08:00", а "end": "09:40" (в будни, когда пары по 1 ч 40 мин) или "09:20" (в субботу, когда пары по 1 ч 20 мин). НИКОГДА не оставляй старое время строки (например, 15:30-17:10), если пара перенесена на 8:00!
 5. Дата в формате "YYYY-MM-DD" (например, "2026-12-19").
-6. Формат времени: "HH:MM" (например, "09:20", "10:40", "13:40", "15:20"). Точки заменяй на двоеточия, добавляй ведущий ноль.
+6. Формат времени: "HH:MM" (например, "08:00", "09:20", "10:40", "13:40", "15:20"). Точки заменяй на двоеточия, добавляй ведущий ноль.
 7. В "subject" пиши название предмета и преподавателя в скобках, например: "МДК 03.01 Ремонт технол. оборуд. (Бегалиев Э.Б.)".
-8. В "room" пиши только кабинет (например, "Б316", "А102", "ПК210"). Если кабинета нет — "".
+8. В "room" пиши только кабинет (например, "Б316", "А102", "ПК210") — без "8.00" и без слова "каб.". Если кабинета нет — "".
 9. Верни строго валидный JSON без markdown по структуре:
 {{
   "date": "YYYY-MM-DD",
@@ -329,7 +335,7 @@ def load_existing_schedule(path: str) -> dict:
             print(f"Не удалось прочитать существующий {path}: {e}")
 
     return {
-        "updatedAt": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "updatedAt": now_msk().strftime("%Y-%m-%d %H:%M"),
         "group": TARGET_GROUP,
         "days": {},
     }
@@ -368,7 +374,7 @@ def main() -> None:
 
     if updated_any:
         schedule["days"] = dict(sorted(schedule["days"].items()))
-        schedule["updatedAt"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+        schedule["updatedAt"] = now_msk().strftime("%Y-%m-%d %H:%M")
 
     with open(OUTPUT_JSON, "w", encoding="utf-8") as f:
         json.dump(schedule, f, ensure_ascii=False, indent=2)
