@@ -26,6 +26,7 @@ jobs:
       - name: Run schedule parser
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          VK_TOKEN: ${{ secrets.VK_TOKEN }}
         run: python parse_schedule.py
 
       - name: Commit and push updated schedule.json
