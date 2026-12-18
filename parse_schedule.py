@@ -9,10 +9,10 @@ from google import genai
 from google.genai import types
 from pypdf import PdfReader
 
+VK_DOMAIN = "nk_knn"
 VK_GROUP_URLS = [
-    "https://m.vk.com/nk_knn",
-    "https://vk.com/nk_knn",
-    "https://vk.ru/nk_knn",
+    f"https://m.vk.com/{VK_DOMAIN}",
+    f"https://vk.com/{VK_DOMAIN}",
 ]
 TARGET_GROUP = "2561"
 OUTPUT_JSON = "schedule.json"
@@ -37,26 +37,82 @@ DEFAULT_14_12_2026 = [
 def is_first_second_course_text(text: str) -> bool:
     cleaned = re.sub(r"\s+", " ", text.lower())
     has_1_2 = bool(
-        re.search(r"(1\s*,\s*2|1\s*-\s*2|1\s*и\s*2|1\s+и\s+2\s+курс|1,\s*2\s*курс)", cleaned)
+        re.search(r"(1\s*,\s*2|1\s*-\s*2|1\s*и\s*2|1\s+и\s+2\s+курс|1,\s*2\s*курс|1_2)", cleaned)
     )
-    has_3_4 = bool(re.search(r"(3\s*,\s*4|3\s*-\s*4|3\s*и\s*4|3,\s*4\s*курс)", cleaned))
+    has_3_4 = bool(re.search(r"(3\s*,\s*4|3\s*-\s*4|3\s*и\s*4|3,\s*4\s*курс|3_4)", cleaned))
     return has_1_2 and not has_3_4
 
 
-def find_latest_pdf_url() -> tuple[str | None, str]:
+def find_latest_pdf_via_vk_api() -> tuple[str | None, str]:
+    token = os.environ.get("VK_TOKEN", "").strip()
+    if not token:
+        print("VK_TOKEN не задан — пропускаем VK API")
+        return None, ""
+
+    try:
+        resp = requests.get(
+            "https://api.vk.com/method/wall.get",
+            params={
+                "domain": VK_DOMAIN,
+                "count": 20,
+                "access_token": token,
+                "v": "5.199",
+            },
+            timeout=20,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+
+        if "error" in payload:
+            print("Ошибка VK API:", payload["error"])
+            return None, ""
+
+        items = payload.get("response", {}).get("items", [])
+        fallback_pdf = None
+        fallback_info = ""
+
+        for post in items:
+            post_text = post.get("text", "") or ""
+            attachments = post.get("attachments", []) or []
+
+            for att in attachments:
+                if att.get("type") != "doc":
+                    continue
+                doc = att.get("doc", {})
+                ext = str(doc.get("ext", "")).lower()
+                title = str(doc.get("title", ""))
+                url = doc.get("url", "")
+
+                if ext != "pdf" or not url:
+                    continue
+
+                combined = f"{post_text} {title}"
+                if is_first_second_course_text(combined):
+                    return url, f"VK API: {title} | {post_text[:120]}"
+
+                if not fallback_pdf and not re.search(r"(3\s*,\s*4|3\s*-\s*4|3_4)", combined.lower()):
+                    fallback_pdf = url
+                    fallback_info = f"VK API (fallback): {title}"
+
+        if fallback_pdf:
+            return fallback_pdf, fallback_info
+
+    except Exception as e:
+        print(f"Не удалось получить стену через VK API: {e}")
+
+    return None, ""
+
+
+def find_latest_pdf_via_html() -> tuple[str | None, str]:
     for base_url in VK_GROUP_URLS:
         try:
             resp = requests.get(base_url, headers=HEADERS, timeout=20)
             resp.raise_for_status()
             html = resp.text
 
-            pdf_matches = re.findall(
-                r'https?://[^\s"\'<>\\]+\.pdf(?:\?[^\s"\'<>\\]*)?',
-                html,
-                flags=re.I,
-            )
-            rel_pdf_matches = re.findall(
-                r'href=["\']([^"\']*\.pdf[^"\']*)["\']',
+            # Ищем ссылки на документы ВК (/doc-XXXX_YYYY...)
+            doc_links = re.findall(
+                r'(?:https?://(?:m\.)?vk\.(?:com|ru))?/doc-\d+_\d+(?:\?[^"\'\s<>\\]+)?',
                 html,
                 flags=re.I,
             )
@@ -66,23 +122,19 @@ def find_latest_pdf_url() -> tuple[str | None, str]:
                 snippet = re.sub(r"<[^>]+>", " ", chunk)
                 snippet = re.sub(r"\s+", " ", snippet)[:450]
                 if is_first_second_course_text("Расписание " + snippet):
-                    chunk_pdfs = re.findall(
-                        r'https?://[^\s"\'<>\\]+\.pdf(?:\?[^\s"\'<>\\]*)?',
+                    chunk_docs = re.findall(
+                        r'(?:https?://(?:m\.)?vk\.(?:com|ru))?/doc-\d+_\d+(?:\?[^"\'\s<>\\]+)?',
                         chunk,
                         flags=re.I,
                     )
-                    if chunk_pdfs:
-                        return chunk_pdfs[0].replace("\\/", "/"), snippet.strip()
+                    if chunk_docs:
+                        full_url = urljoin(base_url, chunk_docs[0].replace("\\/", "/"))
+                        return full_url, snippet.strip()
 
-            for u in pdf_matches:
-                clean_u = u.replace("\\/", "/")
-                if "3_4" not in clean_u.lower() and "3,4" not in clean_u.lower():
-                    return clean_u, f"Найден PDF на {base_url}"
+            if doc_links:
+                full_url = urljoin(base_url, doc_links[0].replace("\\/", "/"))
+                return full_url, f"Найден документ на {base_url}"
 
-            for rel in rel_pdf_matches:
-                full_url = urljoin(base_url, rel).replace("\\/", "/")
-                if ".pdf" in full_url.lower():
-                    return full_url, f"Найден относительный PDF на {base_url}"
         except Exception as e:
             print(f"Не удалось прочитать {base_url}: {e}")
 
@@ -91,14 +143,33 @@ def find_latest_pdf_url() -> tuple[str | None, str]:
 
 def download_file(url: str, dest_path: str) -> bool:
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=30)
+        session = requests.Session()
+        resp = session.get(url, headers=HEADERS, timeout=30, allow_redirects=True)
         resp.raise_for_status()
-        if not resp.content.startswith(b"%PDF"):
-            print("Скачанный файл не похож на PDF")
-            return False
-        with open(dest_path, "wb") as f:
-            f.write(resp.content)
-        return True
+
+        if resp.content.startswith(b"%PDF"):
+            with open(dest_path, "wb") as f:
+                f.write(resp.content)
+            return True
+
+        # Если ВК вернул HTML-страницу предпросмотра документа — вытаскиваем прямую ссылку
+        html = resp.text
+        direct_match = re.search(
+            r'https?://[^\s"\'<>\\]+(?:userapi\.com|vkuser\.net)[^\s"\'<>\\]+',
+            html,
+            flags=re.I,
+        )
+        if direct_match:
+            direct_url = direct_match.group(0).replace("\\/", "/").replace("&amp;", "&")
+            resp2 = session.get(direct_url, headers=HEADERS, timeout=30, allow_redirects=True)
+            resp2.raise_for_status()
+            if resp2.content.startswith(b"%PDF"):
+                with open(dest_path, "wb") as f:
+                    f.write(resp2.content)
+                return True
+
+        print("Скачанный файл не является PDF")
+        return False
     except Exception as e:
         print(f"Ошибка скачивания PDF: {e}")
         return False
@@ -227,7 +298,10 @@ def main() -> None:
     schedule = load_existing_schedule(OUTPUT_JSON)
     schedule["group"] = TARGET_GROUP
 
-    pdf_url, post_info = find_latest_pdf_url()
+    pdf_url, post_info = find_latest_pdf_via_vk_api()
+    if not pdf_url:
+        pdf_url, post_info = find_latest_pdf_via_html()
+
     print("Post info:", post_info)
     print("PDF URL:", pdf_url)
 
@@ -240,12 +314,13 @@ def main() -> None:
             schedule["days"][parsed["date"]] = parsed["lessons"]
             updated_from_pdf = True
             print(f"Обновлено расписание на {parsed['date']} ({len(parsed['lessons'])} пар)")
+        else:
+            print("Gemini не вернул пары для группы", TARGET_GROUP)
+    else:
+        print("PDF не получен — оставляем текущие данные без изменений")
 
-    if not updated_from_pdf:
-        schedule["days"]["2026-12-14"] = sorted(DEFAULT_14_12_2026, key=lesson_sort_key)
-        print("PDF не получен — обновили 2026-12-14 актуальными данными с учётом 08:00-09:40")
-
-    schedule["updatedAt"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    if updated_from_pdf:
+        schedule["updatedAt"] = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     with open(OUTPUT_JSON, "w", encoding="utf-8") as f:
         json.dump(schedule, f, ensure_ascii=False, indent=2)
