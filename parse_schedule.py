@@ -8,7 +8,6 @@ from urllib.parse import urljoin
 import requests
 from google import genai
 from google.genai import types
-from pypdf import PdfReader
 
 VK_DOMAIN = "nk_knn"
 VK_GROUP_URLS = [
@@ -108,7 +107,6 @@ def find_latest_pdf_via_html() -> tuple[str | None, str]:
             resp.raise_for_status()
             html = resp.text
 
-            # Ищем ссылки на документы ВК (/doc-XXXX_YYYY...)
             doc_links = re.findall(
                 r'(?:https?://(?:m\.)?vk\.(?:com|ru))?/doc-\d+_\d+(?:\?[^"\'\s<>\\]+)?',
                 html,
@@ -150,7 +148,6 @@ def download_file(url: str, dest_path: str) -> bool:
                 f.write(resp.content)
             return True
 
-        # Если ВК вернул HTML-страницу предпросмотра документа — вытаскиваем прямую ссылку
         html = resp.text
         direct_match = re.search(
             r'https?://[^\s"\'<>\\]+(?:userapi\.com|vkuser\.net)[^\s"\'<>\\]+',
@@ -173,15 +170,6 @@ def download_file(url: str, dest_path: str) -> bool:
         return False
 
 
-def extract_pdf_text(pdf_path: str) -> str:
-    reader = PdfReader(pdf_path)
-    pages_text = []
-    for idx, page in enumerate(reader.pages, start=1):
-        txt = page.extract_text() or ""
-        pages_text.append(f"--- СТРАНИЦА {idx} ---\n{txt}")
-    return "\n\n".join(pages_text)
-
-
 def normalize_time_str(val: str) -> str:
     s = str(val or "").strip().replace(".", ":")
     parts = s.split(":")
@@ -198,20 +186,23 @@ def lesson_sort_key(lesson: dict) -> int:
     return 0
 
 
-def parse_group_schedule_with_gemini(pdf_text: str, group: str) -> dict | None:
+def parse_group_schedule_with_gemini(pdf_path: str, group: str) -> dict | None:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         print("GEMINI_API_KEY не задан — пропускаем ИИ-разбор")
         return None
 
+    with open(pdf_path, "rb") as f:
+        pdf_bytes = f.read()
+
     client = genai.Client(api_key=api_key)
 
     prompt = f"""
-Извлеки расписание занятий ТОЛЬКО для группы "{group}" из текста PDF-файла расписания колледжа.
+Посмотри на прикреплённый PDF-файл расписания колледжа и извлеки расписание занятий ТОЛЬКО для группы "{group}".
 Очень важные правила разбора таблицы:
-1. В PDF таблицы идут по группам, номера групп могут стоять над столбцами или блоками, а ячейки могут быть сдвинуты. Внимательно соотноси пары, время, преподавателя и кабинет с группой "{group}".
+1. Внимательно найди столбец или блок группы "{group}" на всех страницах PDF и соотнеси время, предмет, преподавателя и кабинет строго с этой группой.
 2. ОСОБОЕ ПРАВИЛО ДЛЯ "8.00" / "08:00" НАД КАБИНЕТОМ: если рядом с парой или над/внутри ячейки кабинета (например, над "А302") написано "8.00" или "08:00", это означает перенос пары на 0-ю пару в 08:00! В таком случае "start" должно быть "08:00", а "end" — "09:40" (если явно не указано другое время окончания). Не используй время строки вроде "15:30-17:10", если пара перенесена на 8:00!
-3. Дата в шапке обычно указана в формате ДД.ММ.ГГГГ или ДД.ММ.ГГ (например, 14.12.2026). Переведи её в ключ даты "YYYY-MM-DD" (например, "2026-12-14").
+3. Дата в шапке обычно указана в формате ДД.ММ.ГГГГ или ДД.ММ.ГГ (например, 21.12.2026). Переведи её в ключ даты "YYYY-MM-DD" (например, "2026-12-21").
 4. Формат времени для каждого занятия: "HH:MM" (например, "08:00", "09:40", "11:20"). Если в исходнике написано "9.40-11.20", приведи к "09:40" и "11:20".
 5. В поле "subject" укажи название предмета и при наличии в скобках преподавателя, например: "Инф. (ЛПЗ) (Курлина Л.Н.)".
 6. В поле "room" укажи только номер/обозначение кабинета (например, "А302" или "Б413") — без "8.00" и без слова "каб.". Если кабинета нет — пустая строка "".
@@ -227,10 +218,9 @@ def parse_group_schedule_with_gemini(pdf_text: str, group: str) -> dict | None:
     }}
   ]
 }}
-
-Текст PDF:
-{pdf_text[:28000]}
 """
+
+    pdf_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
 
     response = None
     for model_name in GEMINI_MODELS:
@@ -239,7 +229,7 @@ def parse_group_schedule_with_gemini(pdf_text: str, group: str) -> dict | None:
                 print(f"Пробуем модель {model_name} (попытка {attempt}/3)...")
                 response = client.models.generate_content(
                     model=model_name,
-                    contents=prompt,
+                    contents=[pdf_part, prompt],
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         temperature=0.1,
@@ -258,6 +248,7 @@ def parse_group_schedule_with_gemini(pdf_text: str, group: str) -> dict | None:
         return None
 
     raw_text = (response.text or "").strip()
+    print("Ответ Gemini:", raw_text[:600])
     if not raw_text:
         return None
 
@@ -319,9 +310,8 @@ def main() -> None:
 
     updated_from_pdf = False
     if pdf_url and download_file(pdf_url, DOWNLOAD_PDF):
-        pdf_text = extract_pdf_text(DOWNLOAD_PDF)
-        print("Extracted PDF chars:", len(pdf_text))
-        parsed = parse_group_schedule_with_gemini(pdf_text, TARGET_GROUP)
+        print("PDF скачан, размер:", os.path.getsize(DOWNLOAD_PDF), "байт")
+        parsed = parse_group_schedule_with_gemini(DOWNLOAD_PDF, TARGET_GROUP)
         if parsed and parsed["lessons"]:
             schedule["days"][parsed["date"]] = parsed["lessons"]
             updated_from_pdf = True
