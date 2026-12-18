@@ -26,13 +26,6 @@ HEADERS = {
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
 }
 
-DEFAULT_14_12_2026 = [
-    {"start": "08:00", "end": "09:40", "subject": "Инф. (ЛПЗ) (Курлина Л.Н.)", "room": "А302"},
-    {"start": "09:40", "end": "11:20", "subject": "Тех. черч. (Запускалова Д.В.)", "room": "Б413"},
-    {"start": "11:30", "end": "13:10", "subject": "Тех. черч. (Запускалова Д.В.)", "room": "Б413"},
-    {"start": "13:40", "end": "15:20", "subject": "ОБЖ (Пупышев И.В.)", "room": "А102"},
-]
-
 
 def is_first_second_course_text(text: str) -> bool:
     cleaned = re.sub(r"\s+", " ", text.lower())
@@ -235,7 +228,7 @@ def parse_group_schedule_with_gemini(pdf_text: str, group: str) -> dict | None:
 """
 
     response = client.models.generate_content(
-    model="gemini-3.5-flash-lite",
+        model="gemini-3.5-flash-lite",
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
@@ -288,9 +281,7 @@ def load_existing_schedule(path: str) -> dict:
     return {
         "updatedAt": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "group": TARGET_GROUP,
-        "days": {
-            "2026-12-14": sorted(DEFAULT_14_12_2026, key=lesson_sort_key),
-        },
+        "days": {},
     }
 
 
