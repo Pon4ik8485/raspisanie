@@ -18,8 +18,8 @@ TARGET_GROUP = "2561"
 OUTPUT_JSON = "schedule.json"
 DOWNLOAD_PDF = "latest_schedule.pdf"
 GEMINI_MODELS = [
-    "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
 ]
 
 HEADERS = {
@@ -40,11 +40,25 @@ def is_first_second_course_text(text: str) -> bool:
     return has_1_2 and not has_3_4
 
 
-def find_latest_pdf_via_vk_api() -> tuple[str | None, str]:
+def extract_date_from_text(text: str) -> str | None:
+    match = re.search(r"(\d{2})\.(\d{2})\.(\d{2,4})", text)
+    if not match:
+        return None
+    day, month, year = match.groups()
+    if len(year) == 2:
+        year = "20" + year
+    return f"{year}-{month}-{day}"
+
+
+def find_recent_pdfs_via_vk_api() -> list[tuple[str, str]]:
     token = os.environ.get("VK_TOKEN", "").strip()
     if not token:
         print("VK_TOKEN не задан — пропускаем VK API")
-        return None, ""
+        return []
+
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    results: list[tuple[str, str]] = []
+    seen_dates: set[str] = set()
 
     try:
         resp = requests.get(
@@ -62,11 +76,9 @@ def find_latest_pdf_via_vk_api() -> tuple[str | None, str]:
 
         if "error" in payload:
             print("Ошибка VK API:", payload["error"])
-            return None, ""
+            return []
 
         items = payload.get("response", {}).get("items", [])
-        fallback_pdf = None
-        fallback_info = ""
 
         for post in items:
             post_text = post.get("text", "") or ""
@@ -84,23 +96,29 @@ def find_latest_pdf_via_vk_api() -> tuple[str | None, str]:
                     continue
 
                 combined = f"{post_text} {title}"
-                if is_first_second_course_text(combined):
-                    return url, f"VK API: {title} | {post_text[:120]}"
+                if not is_first_second_course_text(combined):
+                    continue
 
-                if not fallback_pdf and not re.search(r"(3\s*,\s*4|3\s*-\s*4|3_4)", combined.lower()):
-                    fallback_pdf = url
-                    fallback_info = f"VK API (fallback): {title}"
+                doc_date = extract_date_from_text(combined)
+                # Берём все расписания на сегодня и будущие дни (например, суббота + понедельник)
+                if doc_date:
+                    if doc_date < today_str and len(results) > 0:
+                        continue
+                    if doc_date in seen_dates:
+                        continue
+                    seen_dates.add(doc_date)
 
-        if fallback_pdf:
-            return fallback_pdf, fallback_info
+                results.append((url, f"VK API: {title} | {post_text[:120]}"))
+                if len(results) >= 3:
+                    return results
 
     except Exception as e:
         print(f"Не удалось получить стену через VK API: {e}")
 
-    return None, ""
+    return results
 
 
-def find_latest_pdf_via_html() -> tuple[str | None, str]:
+def find_latest_pdf_via_html() -> list[tuple[str, str]]:
     for base_url in VK_GROUP_URLS:
         try:
             resp = requests.get(base_url, headers=HEADERS, timeout=20)
@@ -125,16 +143,16 @@ def find_latest_pdf_via_html() -> tuple[str | None, str]:
                     )
                     if chunk_docs:
                         full_url = urljoin(base_url, chunk_docs[0].replace("\\/", "/"))
-                        return full_url, snippet.strip()
+                        return [(full_url, snippet.strip())]
 
             if doc_links:
                 full_url = urljoin(base_url, doc_links[0].replace("\\/", "/"))
-                return full_url, f"Найден документ на {base_url}"
+                return [(full_url, f"Найден документ на {base_url}")]
 
         except Exception as e:
             print(f"Не удалось прочитать {base_url}: {e}")
 
-    return None, ""
+    return []
 
 
 def download_file(url: str, dest_path: str) -> bool:
@@ -186,7 +204,9 @@ def lesson_sort_key(lesson: dict) -> int:
     return 0
 
 
-def parse_group_schedule_with_gemini(pdf_path: str, group: str) -> dict | None:
+def parse_group_schedule_with_gemini(
+    pdf_path: str, group: str, hint_date: str | None = None
+) -> dict | None:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         print("GEMINI_API_KEY не задан — пропускаем ИИ-разбор")
@@ -197,24 +217,33 @@ def parse_group_schedule_with_gemini(pdf_path: str, group: str) -> dict | None:
 
     client = genai.Client(api_key=api_key)
 
+    date_hint_line = (
+        f'Подсказка: в названии файла указана дата "{hint_date}". Используй её, если в самом PDF дата не указана явно.\n'
+        if hint_date
+        else ""
+    )
+
     prompt = f"""
-Посмотри на прикреплённый PDF-файл расписания колледжа и извлеки расписание занятий ТОЛЬКО для группы "{group}".
-Очень важные правила разбора таблицы:
-1. Внимательно найди столбец или блок группы "{group}" на всех страницах PDF и соотнеси время, предмет, преподавателя и кабинет строго с этой группой.
-2. ОСОБОЕ ПРАВИЛО ДЛЯ "8.00" / "08:00" НАД КАБИНЕТОМ: если рядом с парой или над/внутри ячейки кабинета (например, над "А302") написано "8.00" или "08:00", это означает перенос пары на 0-ю пару в 08:00! В таком случае "start" должно быть "08:00", а "end" — "09:40" (если явно не указано другое время окончания). Не используй время строки вроде "15:30-17:10", если пара перенесена на 8:00!
-3. Дата в шапке обычно указана в формате ДД.ММ.ГГГГ или ДД.ММ.ГГ (например, 21.12.2026). Переведи её в ключ даты "YYYY-MM-DD" (например, "2026-12-21").
-4. Формат времени для каждого занятия: "HH:MM" (например, "08:00", "09:40", "11:20"). Если в исходнике написано "9.40-11.20", приведи к "09:40" и "11:20".
-5. В поле "subject" укажи название предмета и при наличии в скобках преподавателя, например: "Инф. (ЛПЗ) (Курлина Л.Н.)".
-6. В поле "room" укажи только номер/обозначение кабинета (например, "А302" или "Б413") — без "8.00" и без слова "каб.". Если кабинета нет — пустая строка "".
-7. Верни строго валидный JSON без markdown-оформления по структуре:
+Посмотри на прикреплённый PDF-файл расписания колледжа и извлеки расписание занятий СТРОГО ТОЛЬКО для группы "{group}".
+{date_hint_line}
+КРИТИЧЕСКИ ВАЖНЫЕ ПРАВИЛА РАЗБОРА ТАБЛИЦЫ:
+1. Таблица состоит из горизонтальных блоков по 4 группы в ряд. У КАЖДОЙ группы ровно 3 вертикальные колонки под её номером: [Время] | [Предмет и преподаватель] | [Кабинет].
+2. Найди заголовок ровно "{group}" (обычно он в крайнем правом блоке, под ним буква "Б"). Читай ТОЛЬКО 3 колонки строго под "{group}". НИКОГДА не бери пары из соседней группы слева (например, 2554)!
+3. ПУСТЫЕ ЯЧЕЙКИ: если в строке под "{group}" колонка предмета ПУСТАЯ — пропусти эту строку. НИКОГДА не сдвигай нижние пары вверх на пустое время! Бери время строго из колонки [Время] той же самой строки, где написан предмет.
+4. ОСОБОЕ ПРАВИЛО ДЛЯ "8.00" / "08:00" НАД КАБИНЕТОМ: если рядом с парой или над/внутри ячейки кабинета (например, над "А302") написано "8.00" или "08:00", это перенос на 0-ю пару в 08:00 -> поставь "start": "08:00", "end": "09:40".
+5. Дата в формате "YYYY-MM-DD" (например, "2026-12-19").
+6. Формат времени: "HH:MM" (например, "09:20", "10:40", "13:40", "15:20"). Точки заменяй на двоеточия, добавляй ведущий ноль.
+7. В "subject" пиши название предмета и преподавателя в скобках, например: "МДК 03.01 Ремонт технол. оборуд. (Бегалиев Э.Б.)".
+8. В "room" пиши только кабинет (например, "Б316", "А102", "ПК210"). Если кабинета нет — "".
+9. Верни строго валидный JSON без markdown по структуре:
 {{
   "date": "YYYY-MM-DD",
   "lessons": [
     {{
-      "start": "08:00",
-      "end": "09:40",
+      "start": "13:40",
+      "end": "15:20",
       "subject": "Название предмета (Преподаватель)",
-      "room": "А302"
+      "room": "А102"
     }}
   ]
 }}
@@ -232,7 +261,7 @@ def parse_group_schedule_with_gemini(pdf_path: str, group: str) -> dict | None:
                     contents=[pdf_part, prompt],
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
-                        temperature=0.1,
+                        temperature=0.0,
                     ),
                 )
                 break
@@ -253,7 +282,11 @@ def parse_group_schedule_with_gemini(pdf_path: str, group: str) -> dict | None:
         return None
 
     parsed = json.loads(raw_text)
-    if not isinstance(parsed, dict) or not parsed.get("date"):
+    if not isinstance(parsed, dict):
+        return None
+
+    date_key = str(parsed.get("date") or hint_date or "").strip()
+    if not date_key:
         return None
 
     lessons = []
@@ -275,7 +308,7 @@ def parse_group_schedule_with_gemini(pdf_path: str, group: str) -> dict | None:
     lessons.sort(key=lesson_sort_key)
 
     return {
-        "date": str(parsed["date"]).strip(),
+        "date": date_key,
         "lessons": lessons,
     }
 
@@ -301,27 +334,36 @@ def main() -> None:
     schedule = load_existing_schedule(OUTPUT_JSON)
     schedule["group"] = TARGET_GROUP
 
-    pdf_url, post_info = find_latest_pdf_via_vk_api()
-    if not pdf_url:
-        pdf_url, post_info = find_latest_pdf_via_html()
+    pdf_entries = find_recent_pdfs_via_vk_api()
+    if not pdf_entries:
+        pdf_entries = find_latest_pdf_via_html()
 
-    print("Post info:", post_info)
-    print("PDF URL:", pdf_url)
+    print(f"Найдено PDF для обработки: {len(pdf_entries)}")
 
-    updated_from_pdf = False
-    if pdf_url and download_file(pdf_url, DOWNLOAD_PDF):
-        print("PDF скачан, размер:", os.path.getsize(DOWNLOAD_PDF), "байт")
-        parsed = parse_group_schedule_with_gemini(DOWNLOAD_PDF, TARGET_GROUP)
-        if parsed and parsed["lessons"]:
-            schedule["days"][parsed["date"]] = parsed["lessons"]
-            updated_from_pdf = True
-            print(f"Обновлено расписание на {parsed['date']} ({len(parsed['lessons'])} пар)")
+    updated_any = False
+    for pdf_url, post_info in pdf_entries:
+        print("---")
+        print("Post info:", post_info)
+        print("PDF URL:", pdf_url)
+
+        hint_date = extract_date_from_text(post_info)
+        if download_file(pdf_url, DOWNLOAD_PDF):
+            print("PDF скачан, размер:", os.path.getsize(DOWNLOAD_PDF), "байт")
+            parsed = parse_group_schedule_with_gemini(
+                DOWNLOAD_PDF, TARGET_GROUP, hint_date=hint_date
+            )
+            if parsed and parsed["lessons"]:
+                schedule["days"][parsed["date"]] = parsed["lessons"]
+                updated_any = True
+                print(f"Обновлено расписание на {parsed['date']} ({len(parsed['lessons'])} пар)")
+            else:
+                print("Gemini не вернул пары для группы", TARGET_GROUP)
         else:
-            print("Gemini не вернул пары для группы", TARGET_GROUP)
-    else:
-        print("PDF не получен — оставляем текущие данные без изменений")
+            print("Не удалось скачать PDF:", pdf_url)
 
-    if updated_from_pdf:
+    if updated_any:
+        # Сортируем дни по дате
+        schedule["days"] = dict(sorted(schedule["days"].items()))
         schedule["updatedAt"] = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     with open(OUTPUT_JSON, "w", encoding="utf-8") as f:
