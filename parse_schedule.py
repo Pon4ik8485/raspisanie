@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 from datetime import datetime
 from urllib.parse import urljoin
 
@@ -17,6 +18,10 @@ VK_GROUP_URLS = [
 TARGET_GROUP = "2561"
 OUTPUT_JSON = "schedule.json"
 DOWNLOAD_PDF = "latest_schedule.pdf"
+GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+]
 
 HEADERS = {
     "User-Agent": (
@@ -227,14 +232,30 @@ def parse_group_schedule_with_gemini(pdf_text: str, group: str) -> dict | None:
 {pdf_text[:28000]}
 """
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.1,
-        ),
-    )
+    response = None
+    for model_name in GEMINI_MODELS:
+        for attempt in range(1, 4):
+            try:
+                print(f"Пробуем модель {model_name} (попытка {attempt}/3)...")
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.1,
+                    ),
+                )
+                break
+            except Exception as e:
+                print(f"Ошибка {model_name} (попытка {attempt}/3): {e}")
+                if attempt < 3:
+                    time.sleep(5 * attempt)
+        if response is not None:
+            break
+
+    if response is None:
+        print("Не удалось получить ответ ни от одной модели Gemini")
+        return None
 
     raw_text = (response.text or "").strip()
     if not raw_text:
