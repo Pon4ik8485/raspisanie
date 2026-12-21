@@ -2,7 +2,7 @@ name: Update College Schedule
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: '0 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -11,6 +11,7 @@ permissions:
 jobs:
   update-schedule:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -18,7 +19,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: '3.12'
 
       - name: Install dependencies
         run: pip install requests pypdf google-genai
@@ -32,9 +33,9 @@ jobs:
       - name: Commit and push updated schedule.json
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
           git add schedule.json
-          if git diff --staged --quiet; then
+          if git diff --cached --quiet; then
             echo "Изменений в schedule.json нет"
           else
             git commit -m "chore: update schedule.json"
